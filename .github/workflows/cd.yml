@@ -1,0 +1,19 @@
+name: CD
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+permissions:
+  contents: read
+jobs:
+  deploy:
+    # Replace the placeholder deployment command and secrets after selecting a host.
+    if: ${{ github.event.workflow_run.conclusion == 'success' && vars.DEPLOY_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deployment not configured
+        run: |
+          echo "Choose a hosting provider, add its GitHub Secrets, then replace this step with its deployment command."
+          echo "Configure the CI job named test as a required check in branch protection."
