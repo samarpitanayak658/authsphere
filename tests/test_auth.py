@@ -47,7 +47,14 @@ def test_registration_login_dashboard_and_logout(client):
     response = post_with_csrf(client, "/login", {"email": "avery@example.com", "password": "violet-morning-42"})
     assert response.request.path == "/dashboard"
     assert b"Avery Lane" in response.data
-    response = post_with_csrf(client, "/logout", {})
+    dashboard = client.get("/dashboard")
+    match = re.search(rb'name="csrf_token" value="([^"]+)"', dashboard.data)
+    assert match, "dashboard logout form should include a CSRF token"
+    response = client.post(
+        "/logout",
+        data={"csrf_token": match.group(1).decode()},
+        follow_redirects=True,
+    )
     assert response.request.path == "/login"
     assert client.get("/dashboard").status_code == 302
 
