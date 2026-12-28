@@ -24,6 +24,7 @@ jobs:
       DATABASE_URL: postgresql://authsphere:test-password@localhost:5432/authsphere_test_db
       SECRET_KEY: ci-only-secret
       TESTING: "1"
+      AUTHSPHERE_TEST_DB_RESET: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

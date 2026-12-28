@@ -1,5 +1,6 @@
 """AuthSphere: small Flask authentication app backed by PostgreSQL."""
 import hmac
+import hashlib
 import os
 import re
 import secrets
@@ -7,11 +8,13 @@ from functools import wraps
 
 import psycopg
 from dotenv import load_dotenv
-from flask import Flask, flash, redirect, render_template, request, session, url_for
+from flask import Flask, flash, jsonify, redirect, render_template, request, session, url_for
 from psycopg.rows import dict_row
 from werkzeug.security import check_password_hash, generate_password_hash
 
-load_dotenv(override=True)
+# Environment variables provided by Render or a test command take precedence;
+# .env supplies defaults for local development only.
+load_dotenv(override=False)
 
 app = Flask(__name__)
 app.config.update(
@@ -25,6 +28,7 @@ if not app.config["SECRET_KEY"]:
     raise RuntimeError("Set SECRET_KEY in your environment before starting AuthSphere.")
 
 DATABASE_URL = os.getenv("DATABASE_URL")
+POWERBI_LAUNCH_CODE_TTL_SECONDS = 120
 if not DATABASE_URL and not os.getenv("TESTING"):
     raise RuntimeError("Set DATABASE_URL in your environment before starting AuthSphere.")
 
@@ -50,6 +54,10 @@ app.jinja_env.globals["csrf_token"] = csrf_token
 
 @app.before_request
 def validate_csrf():
+    # Redemption is authorized by a high-entropy, one-use launch code instead
+    # of a browser session cookie. Every browser form still uses CSRF tokens.
+    if request.endpoint == "redeem_powerbi_launch_code":
+        return None
     if request.method == "POST":
         supplied = request.form.get("csrf_token", "")
         expected = session.get("csrf_token", "")
@@ -136,6 +144,59 @@ def register():
 @login_required
 def dashboard():
     return render_template("dashboard.html", full_name=session.get("full_name", "there"))
+
+
+@app.route("/powerbi/launch", methods=["POST"])
+@login_required
+def launch_powerbi():
+    """Issue a short-lived capability and hand it to the local companion."""
+    launch_code = secrets.token_urlsafe(32)
+    code_hash = hashlib.sha256(launch_code.encode("ascii")).hexdigest()
+    try:
+        with get_connection() as connection:
+            # Expired rows can be removed safely whenever a new code is issued.
+            connection.execute(
+                "DELETE FROM powerbi_launch_codes WHERE expires_at <= CURRENT_TIMESTAMP"
+            )
+            connection.execute(
+                "INSERT INTO powerbi_launch_codes (code_hash, user_id, expires_at) "
+                "VALUES (%s, %s, CURRENT_TIMESTAMP + (%s * INTERVAL '1 second'))",
+                (code_hash, session["user_id"], POWERBI_LAUNCH_CODE_TTL_SECONDS),
+            )
+    except psycopg.Error:
+        app.logger.exception("Could not issue a Power BI launch code")
+        return "Power BI launch is temporarily unavailable. Please try again shortly.", 503
+
+    response = redirect(f"authsphere://launch?code={launch_code}", code=302)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@app.route("/api/powerbi/redeem", methods=["POST"])
+def redeem_powerbi_launch_code():
+    """Atomically consume a one-use code supplied by the Windows companion."""
+    payload = request.get_json(silent=True) or {}
+    launch_code = payload.get("code", "")
+    if not isinstance(launch_code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{40,50}", launch_code):
+        return jsonify(ok=False, error="invalid_or_expired_code"), 401
+
+    code_hash = hashlib.sha256(launch_code.encode("ascii")).hexdigest()
+    try:
+        with get_connection() as connection:
+            redeemed = connection.execute(
+                "DELETE FROM powerbi_launch_codes "
+                "WHERE code_hash = %s AND expires_at > CURRENT_TIMESTAMP "
+                "RETURNING user_id",
+                (code_hash,),
+            ).fetchone()
+    except psycopg.Error:
+        app.logger.exception("Could not redeem a Power BI launch code")
+        return jsonify(ok=False, error="temporarily_unavailable"), 503
+
+    if not redeemed:
+        return jsonify(ok=False, error="invalid_or_expired_code"), 401
+    return jsonify(ok=True)
 
 
 @app.route("/logout", methods=["POST"])
